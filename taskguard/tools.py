@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-from taskguard.db import DEFAULT_DB_PATH, get_connection
+from taskguard.db import (
+    DEFAULT_DB_PATH,
+    get_connection,
+    get_readonly_connection,
+    get_table_columns,
+)
 from taskguard.guardrails import validate_readonly_sql
 from taskguard.schemas import ToolSchema
 
@@ -76,8 +82,17 @@ SERVICE_HEALTH_SNAPSHOT: dict[str, dict[str, Any]] = {
 class ToolRegistry:
     """MCP-style tool registry with JSON schemas and safe execution."""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        sql_max_rows: int = 50,
+        sql_timeout_sec: float = 1.5,
+        sql_max_vm_steps: int = 100_000,
+    ) -> None:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        self.sql_max_rows = max(1, sql_max_rows)
+        self.sql_timeout_sec = max(0.05, sql_timeout_sec)
+        self.sql_max_vm_steps = max(1_000, sql_max_vm_steps)
         self._schemas: dict[str, ToolSchema] = {}
         self._handlers: dict[str, Callable[..., dict[str, Any]]] = {}
         self._register_builtin_tools()
@@ -106,6 +121,39 @@ class ToolRegistry:
             for s in self._schemas.values()
         ]
 
+    def _validate_tool_args(self, name: str, args: Any) -> str | None:
+        if not isinstance(args, dict):
+            return "工具参数必须为 JSON 对象（dict）。"
+
+        schema = self._schemas[name].parameters
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+
+        for req_key in required:
+            if req_key not in args or args[req_key] is None:
+                return f"缺少必填参数: {req_key}"
+
+        for key, value in args.items():
+            if key not in properties:
+                return f"包含未定义的参数: {key}"
+            if value is None:
+                continue
+            expected_type = properties[key].get("type")
+            if expected_type == "string" and not isinstance(value, str):
+                return f"参数 `{key}` 类型错误，期望 string。"
+            if expected_type == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+                return f"参数 `{key}` 类型错误，期望 integer。"
+            if expected_type == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                return f"参数 `{key}` 类型错误，期望 number。"
+            if expected_type == "boolean" and not isinstance(value, bool):
+                return f"参数 `{key}` 类型错误，期望 boolean。"
+            if expected_type == "array" and not isinstance(value, list):
+                return f"参数 `{key}` 类型错误，期望 array。"
+            if expected_type == "object" and not isinstance(value, dict):
+                return f"参数 `{key}` 类型错误，期望 object。"
+
+        return None
+
     def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name not in self._handlers:
             return {
@@ -113,6 +161,15 @@ class ToolRegistry:
                 "error_type": "UNKNOWN_TOOL",
                 "error": f"未知工具: {name}",
             }
+
+        validation_error = self._validate_tool_args(name, args)
+        if validation_error:
+            return {
+                "ok": False,
+                "error_type": "INVALID_ARGS",
+                "error": f"工具参数错误: {validation_error}",
+            }
+
         try:
             return self._handlers[name](**args)
         except TypeError as exc:
@@ -192,17 +249,60 @@ class ToolRegistry:
                 "error": check.reason,
             }
 
-        conn = get_connection(self.db_path)
+        conn: sqlite3.Connection | None = None
+        step_interval = 1_000
+        vm_steps = 0
+        aborted_by_limit = False
+        start_ts = time.perf_counter()
+
+        def _progress_handler() -> int:
+            nonlocal vm_steps, aborted_by_limit
+            vm_steps += step_interval
+            if (time.perf_counter() - start_ts) > self.sql_timeout_sec or vm_steps > self.sql_max_vm_steps:
+                aborted_by_limit = True
+                return 1
+            return 0
+
         try:
-            # Enforce read-only at SQLite connection level as second defense layer
+            # Defense-in-depth: read-only URI mode + PRAGMA query_only = ON + VM progress circuit breaker
+            conn = get_readonly_connection(self.db_path)
             conn.execute("PRAGMA query_only = ON;")
+            conn.set_progress_handler(_progress_handler, step_interval)
             cur = conn.execute(sql)
-            rows = [dict(r) for r in cur.fetchall()]
+            fetched = cur.fetchmany(self.sql_max_rows + 1)
+            truncated = len(fetched) > self.sql_max_rows
+            rows = [dict(r) for r in fetched[: self.sql_max_rows]]
             return {
                 "ok": True,
                 "row_count": len(rows),
-                "rows": rows[:50],
+                "truncated": truncated,
+                "rows": rows,
             }
+        except sqlite3.OperationalError as exc:
+            if aborted_by_limit:
+                return {
+                    "ok": False,
+                    "blocked": False,
+                    "error_type": "SQL_TIMEOUT",
+                    "error": (
+                        f"SQL 执行触发资源熔断（超过 {self.sql_timeout_sec}s "
+                        f"或最大指令步数 {self.sql_max_vm_steps} 限制）。"
+                    ),
+                }
+            err_text = str(exc)
+            payload: dict[str, Any] = {
+                "ok": False,
+                "blocked": False,
+                "error_type": "SQL_EXECUTION_ERROR",
+                "error": err_text,
+            }
+            lower_err = err_text.lower()
+            if "no such column" in lower_err or "no such table" in lower_err:
+                try:
+                    payload["schema_hint"] = get_table_columns(self.db_path)
+                except sqlite3.Error:
+                    pass
+            return payload
         except sqlite3.Error as exc:
             return {
                 "ok": False,
@@ -211,7 +311,11 @@ class ToolRegistry:
                 "error": str(exc),
             }
         finally:
-            conn.close()
+            if conn is not None:
+                try:
+                    conn.set_progress_handler(None, 0)
+                finally:
+                    conn.close()
 
     def _search_runbook(self, keyword: str) -> dict[str, Any]:
         kw = keyword.strip().lower()
@@ -237,6 +341,19 @@ class ToolRegistry:
     def _check_service_health(self, service_name: str | None = None) -> dict[str, Any]:
         conn = get_connection(self.db_path)
         try:
+            cur_agg = conn.execute(
+                """
+                SELECT service_name,
+                       COUNT(*) AS log_count,
+                       SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) AS recent_5xx,
+                       MAX(latency_ms) AS max_latency_ms,
+                       ROUND(AVG(latency_ms), 1) AS avg_latency_ms
+                FROM error_logs
+                GROUP BY service_name
+                """
+            )
+            stats = {r["service_name"]: dict(r) for r in cur_agg.fetchall()}
+
             if service_name:
                 if service_name not in SERVICE_HEALTH_SNAPSHOT:
                     return {
@@ -250,24 +367,28 @@ class ToolRegistry:
                     (service_name,),
                 )
                 logs = [dict(r) for r in cur.fetchall()]
+                svc_stats = stats.get(service_name, {})
                 return {
                     "ok": True,
                     "services": {
                         service_name: {
                             **SERVICE_HEALTH_SNAPSHOT[service_name],
+                            "recent_5xx": int(svc_stats.get("recent_5xx") or 0),
+                            "avg_latency_ms": float(svc_stats.get("avg_latency_ms") or 0.0),
                             "recent_logs": logs,
                         }
                     },
                 }
 
-            cur = conn.execute(
-                "SELECT service_name, COUNT(*) AS log_count, MAX(latency_ms) AS max_latency_ms "
-                "FROM error_logs GROUP BY service_name"
-            )
-            stats = {r["service_name"]: dict(r) for r in cur.fetchall()}
             combined = {}
             for svc, info in SERVICE_HEALTH_SNAPSHOT.items():
-                combined[svc] = {**info, "log_summary": stats.get(svc, {})}
+                svc_stats = stats.get(svc, {})
+                combined[svc] = {
+                    **info,
+                    "recent_5xx": int(svc_stats.get("recent_5xx") or 0),
+                    "avg_latency_ms": float(svc_stats.get("avg_latency_ms") or 0.0),
+                    "log_summary": svc_stats,
+                }
             return {"ok": True, "services": combined}
         finally:
             conn.close()

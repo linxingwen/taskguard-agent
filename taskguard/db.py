@@ -4,12 +4,29 @@ import sqlite3
 from pathlib import Path
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "taskguard.db"
+ALLOWED_BUSINESS_TABLES: tuple[str, ...] = ("products", "orders", "error_logs")
 
 
 def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     target = Path(db_path) if db_path else DEFAULT_DB_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_readonly_connection(
+    db_path: Path | str | None = None,
+    timeout: float = 5.0,
+) -> sqlite3.Connection:
+    target = (Path(db_path) if db_path else DEFAULT_DB_PATH).resolve()
+    uri = f"{target.as_uri()}?mode=ro"
+    conn = sqlite3.connect(
+        uri,
+        uri=True,
+        timeout=timeout,
+        check_same_thread=False,
+    )
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -99,3 +116,28 @@ def init_db(db_path: Path | str | None = None) -> Path:
     finally:
         conn.close()
     return target
+
+
+def inspect_business_schema(db_path: Path | str | None = None) -> dict[str, list[dict[str, str]]]:
+    """Read column definitions for allowlisted business tables using a read-only connection."""
+    conn = get_readonly_connection(db_path)
+    try:
+        conn.execute("PRAGMA query_only = ON;")
+        schema: dict[str, list[dict[str, str]]] = {}
+        for table in ALLOWED_BUSINESS_TABLES:
+            cur = conn.execute(f"PRAGMA table_info({table})")
+            cols = [
+                {"name": str(row["name"]), "type": str(row["type"])}
+                for row in cur.fetchall()
+            ]
+            if cols:
+                schema[table] = cols
+        return schema
+    finally:
+        conn.close()
+
+
+def get_table_columns(db_path: Path | str | None = None) -> dict[str, list[str]]:
+    """Return mapping of allowlisted business table names to their column names."""
+    schema = inspect_business_schema(db_path)
+    return {table: [col["name"] for col in cols] for table, cols in schema.items()}

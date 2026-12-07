@@ -35,12 +35,29 @@ class AgentRequest(BaseModel):
 
 
 class AgentResponse(BaseModel):
+    run_id: str | None = None
+    created_at: str | None = None
     query: str
     answer: str
     status: Literal["completed", "blocked", "max_steps_reached", "failed"]
     steps_taken: int
     max_steps: int
     self_corrected: bool = False
+    error_code: str | None = None
+    token_usage: dict[str, int] | None = None
     traces: list[StepTrace] = Field(default_factory=list)
     guardrail_events: list[GuardrailEvent] = Field(default_factory=list)
     total_duration_ms: float = 0.0
+
+
+class RunSummary(BaseModel):
+    run_id: str
+    query: str
+    status: Literal["completed", "blocked", "max_steps_reached", "failed"]
+    error_code: str | None = None
+    steps_taken: int
+    max_steps: int
+    self_corrected: bool = False
+    total_duration_ms: float = 0.0
+    guardrail_count: int = 0
+    created_at: str

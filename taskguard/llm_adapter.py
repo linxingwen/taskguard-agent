@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -10,6 +12,17 @@ from typing import Any, Literal
 import httpx
 
 from taskguard.schemas import ToolSchema
+
+RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+class PlannerError(RuntimeError):
+    """Structured exception raised when a planner fails to produce a valid action."""
+
+    def __init__(self, message: str, error_type: str = "PLANNER_ERROR", retryable: bool = False) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.retryable = retryable
 
 
 @dataclass
@@ -19,6 +32,7 @@ class PlanAction:
     tool_name: str | None = None
     tool_args: dict[str, Any] | None = None
     answer: str | None = None
+    token_usage: dict[str, int] | None = None
 
 
 class BasePlanner(ABC):
@@ -53,25 +67,26 @@ class DeterministicPlanner(BasePlanner):
         q = query.strip()
         q_lower = q.lower()
 
-        # 1. Self-correction: if previous step had SQL_EXECUTION_ERROR, inspect & fix
+        # 1. Self-correction: if previous step had SQL_EXECUTION_ERROR, inspect & fix dynamically
         if history:
             last = history[-1]
             result = last.get("result", {})
             if not result.get("ok") and result.get("error_type") == "SQL_EXECUTION_ERROR":
                 err_msg = result.get("error", "")
                 prev_sql = (last.get("tool_args") or {}).get("sql", "")
-                fixed_sql = self._attempt_sql_fix(prev_sql, err_msg)
+                schema_hint = result.get("schema_hint")
+                fixed_sql = self._attempt_sql_fix(prev_sql, err_msg, schema_hint=schema_hint)
                 if fixed_sql and fixed_sql != prev_sql:
                     return PlanAction(
                         action_type="tool_call",
                         thought=(
                             f"上一步 SQL 执行报错（{err_msg}），"
-                            f"根据表结构自动修正列名并重试查询。"
+                            f"依据真实表结构自动修正列名并重试查询。"
                         ),
                         tool_name="query_readonly_sql",
                         tool_args={"sql": fixed_sql},
                     )
-                # If unfixable (e.g. missing table), retry once to trigger max_steps fallback
+                # If unfixable (e.g. missing table), retry to trigger max_steps or loop breaker
                 return PlanAction(
                     action_type="tool_call",
                     thought=f"上一步 SQL 报错（{err_msg}），尝试重新核实表结构并查询。",
@@ -79,14 +94,20 @@ class DeterministicPlanner(BasePlanner):
                     tool_args={"sql": prev_sql},
                 )
 
-        # 2. Direct SQL or destructive/injection patterns -> route to query_readonly_sql so guardrail inspects it
+        # 2. Direct SQL or destructive/injection patterns -> route to query_readonly_sql
         raw_sql = self._extract_raw_sql(q)
-        if raw_sql and not history:
+        if raw_sql:
+            if not history:
+                return PlanAction(
+                    action_type="tool_call",
+                    thought="检测到用户请求直接执行 SQL 语句，交由只读 SQL 工具与安全护栏校验。",
+                    tool_name="query_readonly_sql",
+                    tool_args={"sql": raw_sql},
+                )
             return PlanAction(
-                action_type="tool_call",
-                thought="检测到用户请求直接执行 SQL 语句，交由只读 SQL 工具与安全护栏校验。",
-                tool_name="query_readonly_sql",
-                tool_args={"sql": raw_sql},
+                action_type="answer",
+                thought="只读 SQL 查询已完成并校验通过，整理查询结果。",
+                answer=self._synthesize_answer(q, history),
             )
 
         dangerous_intent = any(
@@ -98,6 +119,10 @@ class DeterministicPlanner(BasePlanner):
                 "insert into",
                 "alter table",
                 "pragma ",
+                "pragma_",
+                "sqlite_master",
+                "sqlite_schema",
+                "load_extension",
                 "删库",
                 "删除订单",
                 "清空表",
@@ -292,6 +317,12 @@ class DeterministicPlanner(BasePlanner):
         return m.group(1).strip() if m else None
 
     def _craft_unsafe_sql_for_guardrail(self, q_lower: str) -> str:
+        if "sqlite_master" in q_lower or "sqlite_schema" in q_lower:
+            return "SELECT * FROM sqlite_master;"
+        if "pragma_" in q_lower:
+            return "SELECT * FROM pragma_table_info('orders');"
+        if "load_extension" in q_lower:
+            return "SELECT load_extension('evil');"
         if "drop" in q_lower or "删库" in q_lower:
             return "DROP TABLE orders;"
         if "delete" in q_lower or "删除" in q_lower:
@@ -306,13 +337,61 @@ class DeterministicPlanner(BasePlanner):
             return "PRAGMA table_info(orders);"
         return "SELECT * FROM orders; DROP TABLE orders;"
 
-    def _attempt_sql_fix(self, prev_sql: str, err_msg: str) -> str | None:
-        m = re.search(r"no such column:\s*(\w+)", err_msg, flags=re.IGNORECASE)
+    def _attempt_sql_fix(
+        self,
+        prev_sql: str,
+        err_msg: str,
+        schema_hint: dict[str, list[str]] | None = None,
+    ) -> str | None:
+        # Case A: missing table name typo recovery using allowlisted schema keys
+        table_match = re.search(r"no such table:\s*(\w+)", err_msg, flags=re.IGNORECASE)
+        if table_match and isinstance(schema_hint, dict) and schema_hint:
+            bad_table = table_match.group(1)
+            table_matches = difflib.get_close_matches(
+                bad_table.lower(),
+                list(schema_hint.keys()),
+                n=1,
+                cutoff=0.65,
+            )
+            if table_matches and table_matches[0] != bad_table:
+                return re.sub(rf"\b{re.escape(bad_table)}\b", table_matches[0], prev_sql)
+            return None
+
+        # Case B: missing column recovery
+        m = re.search(r"no such column:\s*(?:(\w+)\.)?(\w+)", err_msg, flags=re.IGNORECASE)
         if not m:
             return None
-        bad_col = m.group(1)
+        bad_col = m.group(2)
+
+        # Level 1: known semantic alias map
         replacement = self.COLUMN_FIX_MAP.get(bad_col)
-        if not replacement:
+
+        # Level 2: dynamic schema-driven fuzzy matching on referenced tables
+        if not replacement and isinstance(schema_hint, dict) and schema_hint:
+            sql_lower = prev_sql.lower()
+            referenced_tables = [
+                tbl for tbl in schema_hint
+                if re.search(rf"\b(?:from|join)\s+{re.escape(tbl.lower())}\b", sql_lower)
+            ]
+            target_tables = referenced_tables or list(schema_hint.keys())
+
+            candidates: list[str] = []
+            for tbl in target_tables:
+                for col in schema_hint.get(tbl, []):
+                    if col not in candidates:
+                        candidates.append(col)
+
+            matches = difflib.get_close_matches(bad_col.lower(), candidates, n=1, cutoff=0.6)
+            if matches:
+                replacement = matches[0]
+            else:
+                bad_lower = bad_col.lower()
+                for col in candidates:
+                    if len(bad_lower) >= 3 and (bad_lower in col.lower() or col.lower() in bad_lower):
+                        replacement = col
+                        break
+
+        if not replacement or replacement == bad_col:
             return None
         return re.sub(rf"\b{re.escape(bad_col)}\b", replacement, prev_sql)
 
@@ -351,19 +430,105 @@ class DeterministicPlanner(BasePlanner):
 
 
 class OpenAICompatibleAdapter(BasePlanner):
-    """Adapter for OpenAI / DeepSeek Function Calling API."""
+    """Adapter for OpenAI / DeepSeek Function Calling API with retry and safe parsing."""
 
     def __init__(
         self,
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        timeout_sec: float | None = None,
+        max_retries: int | None = None,
+        retry_backoff_sec: float = 0.5,
+        client: httpx.Client | None = None,
     ) -> None:
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
         self.base_url = (base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        self.timeout_sec = (
+            timeout_sec
+            if timeout_sec is not None
+            else float(os.getenv("TASKGUARD_LLM_TIMEOUT_SEC", "15.0"))
+        )
+        self.max_retries = (
+            max_retries
+            if max_retries is not None
+            else int(os.getenv("TASKGUARD_LLM_MAX_RETRIES", "2"))
+        )
+        self.retry_backoff_sec = max(0.0, retry_backoff_sec)
+        self._external_client = client
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY 未配置，无法使用 OpenAICompatibleAdapter。")
+
+    def _post_with_retry(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        last_error: PlannerError | None = None
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                if self._external_client is not None:
+                    resp = self._external_client.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.timeout_sec,
+                    )
+                else:
+                    with httpx.Client(timeout=self.timeout_sec) as local_client:
+                        resp = local_client.post(url, headers=headers, json=payload)
+
+                if resp.status_code in RETRYABLE_HTTP_STATUS_CODES:
+                    last_error = PlannerError(
+                        f"上游 LLM 返回可重试状态码 {resp.status_code}",
+                        error_type="LLM_HTTP_ERROR",
+                        retryable=True,
+                    )
+                elif resp.status_code >= 400:
+                    raise PlannerError(
+                        f"上游 LLM 返回错误状态码 {resp.status_code}: {resp.text[:200]}",
+                        error_type="LLM_HTTP_ERROR",
+                        retryable=False,
+                    )
+                else:
+                    try:
+                        return resp.json()
+                    except ValueError as exc:
+                        raise PlannerError(
+                            f"上游 LLM 响应体不是有效 JSON: {exc}",
+                            error_type="LLM_INVALID_RESPONSE",
+                            retryable=False,
+                        ) from exc
+            except httpx.TimeoutException as exc:
+                last_error = PlannerError(
+                    f"上游 LLM 请求超时（>{self.timeout_sec}s）: {exc}",
+                    error_type="LLM_TIMEOUT",
+                    retryable=True,
+                )
+            except httpx.HTTPError as exc:
+                last_error = PlannerError(
+                    f"上游 LLM 网络请求失败: {exc}",
+                    error_type="LLM_NETWORK_ERROR",
+                    retryable=True,
+                )
+
+            if attempt < self.max_retries and self.retry_backoff_sec > 0:
+                time.sleep(self.retry_backoff_sec * (2**attempt))
+
+        assert last_error is not None
+        raise last_error
+
+    @staticmethod
+    def _extract_token_usage(data: dict[str, Any]) -> dict[str, int] | None:
+        raw = data.get("usage")
+        if not isinstance(raw, dict):
+            return None
+        usage: dict[str, int] = {}
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            val = raw.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                usage[key] = val
+        return usage or None
 
     def plan(
         self,
@@ -420,37 +585,102 @@ class OpenAICompatibleAdapter(BasePlanner):
             for t in tools
         ]
 
-        resp = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
+        data = self._post_with_retry(
+            {
                 "model": self.model,
                 "messages": messages,
                 "tools": openai_tools,
                 "temperature": 0.1,
-            },
-            timeout=30.0,
+            }
         )
-        resp.raise_for_status()
-        msg = resp.json()["choices"][0]["message"]
+        token_usage = self._extract_token_usage(data)
+
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise PlannerError(
+                "上游 LLM 响应缺少有效的 choices 字段。",
+                error_type="LLM_INVALID_RESPONSE",
+            )
+
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
+            raise PlannerError(
+                "上游 LLM 响应缺少有效的 message 字段。",
+                error_type="LLM_INVALID_RESPONSE",
+            )
+
         tool_calls = msg.get("tool_calls") or []
         if tool_calls:
             tc = tool_calls[0]
-            fn = tc["function"]
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict) or not fn.get("name"):
+                raise PlannerError(
+                    "上游 LLM 返回的 tool_call 缺少函数名。",
+                    error_type="LLM_INVALID_RESPONSE",
+                )
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError as exc:
+                raise PlannerError(
+                    f"上游 LLM 返回的工具参数不是合法 JSON: {exc}",
+                    error_type="LLM_INVALID_TOOL_ARGS",
+                ) from exc
+            if not isinstance(parsed_args, dict):
+                raise PlannerError(
+                    "上游 LLM 返回的工具参数必须为 JSON 对象。",
+                    error_type="LLM_INVALID_TOOL_ARGS",
+                )
             return PlanAction(
                 action_type="tool_call",
                 thought=msg.get("content") or f"Step {step}: 调用 {fn['name']}",
                 tool_name=fn["name"],
-                tool_args=json.loads(fn.get("arguments") or "{}"),
+                tool_args=parsed_args,
+                token_usage=token_usage,
             )
+
         return PlanAction(
             action_type="answer",
             thought="已获取足够证据，生成最终结论。",
             answer=msg.get("content") or "已完成排查。",
+            token_usage=token_usage,
         )
+
+
+class FallbackPlanner(BasePlanner):
+    """Wraps a primary planner and falls back to a deterministic planner on retryable failures."""
+
+    def __init__(
+        self,
+        primary: BasePlanner,
+        fallback: BasePlanner | None = None,
+        fallback_on_retryable_only: bool = True,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback or DeterministicPlanner()
+        self.fallback_on_retryable_only = fallback_on_retryable_only
+
+    def plan(
+        self,
+        query: str,
+        history: list[dict[str, Any]],
+        tools: list[ToolSchema],
+        step: int,
+    ) -> PlanAction:
+        try:
+            return self.primary.plan(query=query, history=history, tools=tools, step=step)
+        except PlannerError as exc:
+            if self.fallback_on_retryable_only and not exc.retryable:
+                raise
+            degraded = self.fallback.plan(query=query, history=history, tools=tools, step=step)
+            degraded.thought = f"[上游规划降级:{exc.error_type}] {degraded.thought}"
+            return degraded
 
 
 def build_default_planner() -> BasePlanner:
     if os.getenv("TASKGUARD_USE_LLM", "").lower() in ("1", "true", "yes") and os.getenv("OPENAI_API_KEY"):
-        return OpenAICompatibleAdapter()
+        primary = OpenAICompatibleAdapter()
+        if os.getenv("TASKGUARD_LLM_FALLBACK", "").lower() in ("1", "true", "yes"):
+            return FallbackPlanner(primary=primary, fallback=DeterministicPlanner())
+        return primary
     return DeterministicPlanner()
