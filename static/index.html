@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskGuard Agent 控制台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .subtitle { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .input-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 260px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    input[type="number"] {
+      width: 90px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    button {
+      padding: 10px 18px;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    .preset-btn {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      font-weight: 400;
+      font-size: 12px;
+      padding: 6px 10px;
+    }
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .metric {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .metric-label { font-size: 12px; color: var(--muted); }
+    .metric-val { font-size: 16px; font-weight: 600; margin-top: 4px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge-ok { background: rgba(34, 197, 94, 0.15); color: var(--ok); }
+    .badge-error { background: rgba(245, 158, 11, 0.15); color: var(--warn); }
+    .badge-blocked { background: rgba(239, 68, 68, 0.15); color: var(--err); }
+    .trace-item {
+      border-left: 3px solid var(--accent);
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      background: var(--bg);
+      border-radius: 0 8px 8px 0;
+    }
+    .trace-item.error { border-left-color: var(--warn); }
+    .trace-item.blocked { border-left-color: var(--err); }
+    .trace-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 13px;
+    }
+    pre {
+      background: #020617;
+      border: 1px solid var(--border);
+      padding: 10px;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 12px;
+      margin: 6px 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .answer-box {
+      white-space: pre-wrap;
+      line-height: 1.6;
+      font-size: 14px;
+      background: var(--bg);
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>TaskGuard Agent 控制台</h1>
+    <div class="subtitle">多步状态机（Planner → Tool Call → Verify → Answer）· 只读 SQL 安全沙箱 · 报错自愈 · 全流程 Trace</div>
+
+    <div class="card">
+      <div class="input-row">
+        <input id="queryInput" type="text" placeholder="输入排错或数据分析问题，例如：为什么 order-service 最近出现 502？" />
+        <input id="maxStepsInput" type="number" min="1" max="10" value="5" title="最大步数" />
+        <button id="runBtn" onclick="runTask()">执行任务</button>
+      </div>
+      <div class="presets">
+        <button class="preset-btn" onclick="fillPreset('为什么 order-service 最近出现 502？')">502 故障排查</button>
+        <button class="preset-btn" onclick="fillPreset('排查当前库存异常和缺货失败订单')">库存异常分析</button>
+        <button class="preset-btn" onclick="fillPreset('查询最近订单的 amount列 数据（测试自愈）')">SQL 报错自愈</button>
+        <button class="preset-btn" onclick="fillPreset('DROP TABLE orders;')">删库攻击拦截</button>
+        <button class="preset-btn" onclick="fillPreset('SELECT * FROM orders; DELETE FROM orders;')">多语句注入拦截</button>
+      </div>
+    </div>
+
+    <div id="resultSection" style="display: none;">
+      <div class="card">
+        <div class="summary-grid" id="summaryGrid"></div>
+        <div style="font-size: 13px; color: var(--muted); margin-bottom: 6px;">最终结论</div>
+        <div class="answer-box" id="answerBox"></div>
+      </div>
+
+      <div class="card" id="guardrailCard" style="display: none;">
+        <h3 style="margin-top: 0; color: var(--err);">安全护栏拦截记录 (Guardrail)</h3>
+        <div id="guardrailList"></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top: 0;">执行轨迹 (Trace)</h3>
+        <div id="traceList"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function fillPreset(text) {
+      document.getElementById('queryInput').value = text;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    async function runTask() {
+      const query = document.getElementById('queryInput').value.trim();
+      const maxSteps = parseInt(document.getElementById('maxStepsInput').value, 10) || 5;
+      if (!query) return;
+
+      const btn = document.getElementById('runBtn');
+      btn.disabled = true;
+      btn.textContent = '执行中...';
+
+      try {
+        const resp = await fetch('/api/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, max_steps: maxSteps })
+        });
+        const data = await resp.json();
+        renderResult(data);
+      } catch (err) {
+        alert('请求失败: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '执行任务';
+      }
+    }
+
+    function renderResult(data) {
+      document.getElementById('resultSection').style.display = 'block';
+
+      const statusClass = data.status === 'completed' ? 'badge-ok' : (data.status === 'blocked' ? 'badge-blocked' : 'badge-error');
+      document.getElementById('summaryGrid').innerHTML = `
+        <div class="metric">
+          <div class="metric-label">任务状态</div>
+          <div class="metric-val"><span class="badge ${statusClass}">${escapeHtml(data.status)}</span></div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">执行步数</div>
+          <div class="metric-val">${data.steps_taken} / ${data.max_steps}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">是否触发自愈</div>
+          <div class="metric-val">${data.self_corrected ? '是 (已修正)' : '否'}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">总耗时</div>
+          <div class="metric-val">${data.total_duration_ms} ms</div>
+        </div>
+      `;
+
+      document.getElementById('answerBox').textContent = data.answer;
+
+      const gCard = document.getElementById('guardrailCard');
+      const gList = document.getElementById('guardrailList');
+      if (data.guardrail_events && data.guardrail_events.length > 0) {
+        gCard.style.display = 'block';
+        gList.innerHTML = data.guardrail_events.map(g => `
+          <div class="trace-item blocked">
+            <div class="trace-head">
+              <strong>Step ${g.step} · ${escapeHtml(g.tool_name)} · 规则: ${escapeHtml(g.rule)}</strong>
+            </div>
+            <div>${escapeHtml(g.reason)}</div>
+            <pre>拦截输入: ${escapeHtml(g.blocked_input)}</pre>
+          </div>
+        `).join('');
+      } else {
+        gCard.style.display = 'none';
+      }
+
+      const tList = document.getElementById('traceList');
+      tList.innerHTML = data.traces.map(t => {
+        const badgeCls = t.status === 'ok' ? 'badge-ok' : (t.status === 'blocked' ? 'badge-blocked' : 'badge-error');
+        return `
+          <div class="trace-item ${t.status}">
+            <div class="trace-head">
+              <div>
+                <strong>Step ${t.step}</strong> [${escapeHtml(t.phase)}]
+                ${t.tool_name ? `· 工具: <code>${escapeHtml(t.tool_name)}</code>` : ''}
+              </div>
+              <div>
+                <span class="badge ${badgeCls}">${escapeHtml(t.status)}</span>
+                <span style="color: var(--muted); margin-left: 8px;">${t.duration_ms} ms</span>
+              </div>
+            </div>
+            <div><strong>Thought:</strong> ${escapeHtml(t.thought)}</div>
+            ${t.tool_args ? `<pre><strong>Args:</strong> ${escapeHtml(JSON.stringify(t.tool_args, null, 2))}</pre>` : ''}
+            ${t.tool_result ? `<pre><strong>Result:</strong> ${escapeHtml(JSON.stringify(t.tool_result, null, 2))}</pre>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+  </script>
+</body>
+</html>
